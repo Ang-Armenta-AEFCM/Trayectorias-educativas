@@ -2,13 +2,17 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const fmt = n => n == null || !Number.isFinite(Number(n)) ? '—' : Number(n).toLocaleString('es-MX');
+const fmtPct = n => n == null || !Number.isFinite(Number(n)) ? '—' : Number(n).toLocaleString('es-MX',{minimumFractionDigits:1,maximumFractionDigits:2})+' %';
+// Cortes fijos por indicador, de modo que los dos ciclos sean visualmente comparables.
+const RATE_HEAT_MAX={no_promovidos:7,abandono:7,no_certificado:3};
+const RATE_HEAT_MIN={no_promovidos:.05,abandono:.05,no_certificado:.025};
 const escapeHTML = s => String(s ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const normalize = s => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().trim();
 const METRICS = {total:'Total combinado', no_promovidos:'No promovidos', abandono:'Abandono', no_certificado:'No certificados'};
 const DATA = {'2025-2026':'data/trayectorias_2025_2026.json','2026-2027':'data/trayectorias_2026_2027.json'};
 const CDMX = {xmin:-99.38,ymin:19.03,xmax:-98.91,ymax:19.61,spatialReference:{wkid:4326}};
 const palette = ['#e6d194','#a57f2c','#1e5b4f','#9b2247','#611232'];
-const state = {compare:false,selected:null,data:{},views:{},points:{},highlights:{},pointOffsets:{A:new Map(),B:new Map()},rows:{A:[],B:[]},toggles:{A:{points:true,clusters:true,heat:true},B:{points:true,clusters:true,heat:true}},heatFrames:{A:0,B:0},heatMotionFrames:{A:0,B:0},heatSnapshots:{A:null,B:null},heatRebuildTimers:{A:0,B:0},mapReady:{A:false,B:false},compareOpen:false};
+const state = {compare:false,selected:null,data:{},views:{},points:{},highlights:{},pointOffsets:{A:new Map(),B:new Map()},rows:{A:[],B:[]},toggles:{A:{points:true,clusters:true,heat:true,rate:false},B:{points:true,clusters:true,heat:true,rate:false}},heatFrames:{A:0,B:0},heatMotionFrames:{A:0,B:0},heatSnapshots:{A:null,B:null},heatRebuildTimers:{A:0,B:0},heatBeforeRate:{A:true,B:true},mapReady:{A:false,B:false},compareOpen:false};
 
 function numeric(v){return v == null || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null)}
 function school(row,cycle,index){
@@ -27,6 +31,19 @@ function value(r,metric,grade){
   if(metric==='no_certificado')return grade!=='3'&&grade!=='total'?null:r.no_certificado_3;
   return r[metric+'_'+(grade==='total'?'total':grade)]??null;
 }
+// Casos / matrícula de referencia, no una tasa oficial ni una matrícula del grado.
+function rate(r,metric){
+  if(metric==='total'||!Number.isFinite(r.matricula)||r.matricula<=0)return null;
+  const cases=value(r,metric,'total');
+  return cases===null?null:100*cases/r.matricula;
+}
+function rateRows(c){
+  // Incluir CCT con cero casos si están registrados: contribuyen al denominador.
+  return available(c).filter(r=>r.lat!==null&&r.lon!==null&&matches(r,c)&&
+     r.matricula>0&&value(r,c.metric,'total')!==null&&value(r,c.metric,'total')>=c.minimum);
+}
+function ratioSupported(c){return c.metric!=='total'&&c.grade==='total'}
+function heatActive(side){const t=state.toggles[side];return t.heat||t.rate}
 function el(side,id){return $(id+(side==='B'?'B':''))}
 function control(side){
   return {cycle:el(side,'cycle').value,nivel:el(side,'nivel').value,alcaldia:el(side,'alcaldia').value,sostenimiento:el(side,'sostenimiento').value,metric:el(side,'metric').value,grade:el(side,'grado').value,minimum:Math.max(0,Number(el(side,'minimum').value)||0),search:normalize(el(side,'search').value)};
@@ -92,7 +109,12 @@ function tableFromRows(rows){return '<table class="dataTable"><tbody>'+rows.map(
 function renderDetail(r,side='A'){
   state.selected={row:r,side};
   $('detailTitle').textContent=r.nombre;
-  $('detailContent').innerHTML='<span class="pill">'+escapeHTML(r.cct+' · '+r.cycle)+'</span>'+tableFromRows(rowsForDetail(r));
+  const ratioOn=state.toggles[side].rate;
+  const metric=control(side).metric,percent=rate(r,metric);
+  const rateInfo=ratioOn?'<p class="muted"><strong>'+escapeHTML(METRICS[metric]||metric)+
+    ' / matrícula de referencia:</strong> '+(percent===null?'Sin matrícula o indicador disponible':escapeHTML(fmtPct(percent)))+
+    ' · La matrícula corresponde al CCT completo, no al grado ni necesariamente al ciclo.</p>':'';
+  $('detailContent').innerHTML='<span class="pill">'+escapeHTML(r.cct+' · '+r.cycle)+'</span>'+rateInfo+tableFromRows(rowsForDetail(r));
   $('compareSelected').disabled=false;
   $('detail').classList.remove('hidden');$('detail').scrollTop=0;
   markSelected(side,r);
@@ -120,6 +142,13 @@ function renderComparison(){
   const omit=new Set(['CCT','Ciclo escolar','Nivel educativo','Alcaldía','Sostenimiento','Turno','Domicilio']);
   const ra=new Map(a?rowsForDetail(a).filter(([label])=>!omit.has(label)):[]);
   const rb=new Map(b?rowsForDetail(b).filter(([label])=>!omit.has(label)):[]);
+  if(state.toggles.A.rate||state.toggles.B.rate){
+    for(const [metric,label] of [['no_promovidos','No promoción / matrícula (%)'],['abandono','Abandono / matrícula (%)'],['no_certificado','No certificación / matrícula (%)']]){
+      const pa=a?rate(a,metric):null,pb=b?rate(b,metric):null;
+      if(pa!==null)ra.set(label,fmtPct(pa));
+      if(pb!==null)rb.set(label,fmtPct(pb));
+    }
+  }
   const names=[...new Set([...ra.keys(),...rb.keys()])];
   const cell=(rows,key)=>rows.has(key)?escapeHTML(typeof rows.get(key)==='number'?fmt(rows.get(key)):rows.get(key)):'—';
   $('compareResult').innerHTML='<div class="comparisonTableWrap"><table class="comparisonTable"><thead><tr><th scope="col">Indicador</th><th scope="col">'+brief(a,'A')+'</th><th scope="col">'+brief(b,'B')+'</th></tr></thead><tbody>'+names.map(key=>'<tr><th scope="row">'+escapeHTML(key)+'</th><td>'+cell(ra,key)+'</td><td>'+cell(rb,key)+'</td></tr>').join('')+'</tbody></table></div>';
@@ -163,16 +192,42 @@ function updateSummary(){
   const missing=available(c).filter(r=>r.lat===null||r.lon===null).length;
   $('sourceNote').textContent=(c.cycle==='2025-2026'?'2025–2026: primaria y secundaria; abandono y reprobados (no promovidos) de las bases depuradas, no certificados de 3.º de secundaria.':'2026–2027: no promovidos y abandono de primaria y secundaria; no certificados de secundaria cuando existe registro. Abandono disponible por CCT y turno en secundaria, sin desglose por grado.')+(missing?' '+fmt(missing)+' CCT sin coordenadas siguen disponibles en la ficha comparativa.':'');
 }
+function updateLayerButton(side,type){
+  const id={points:'showSchools',clusters:'showClusters',heat:'showHeat',rate:'showRate'}[type];
+  const on=state.toggles[side][type],btn=el(side,id);
+  btn.setAttribute('aria-pressed',String(on));btn.classList.toggle('isActive',on);
+}
+function hideHeat(side){
+  $('heat'+side).classList.remove('isVisible');
+  state.heatSnapshots[side]=null;
+  clearTimeout(state.heatRebuildTimers[side]);cancelAnimationFrame(state.heatFrames[side]);
+  state.heatRebuildTimers[side]=0;state.heatFrames[side]=0;
+}
 function setToggle(side,type,on){
-  state.toggles[side][type]=on;
-  const id=type==='points'?'showSchools':type==='clusters'?'showClusters':'showHeat';
-  const btn=el(side,id);btn.setAttribute('aria-pressed',String(on));btn.classList.toggle('isActive',on);
-  if(type==='heat'){
-    const overlay=$('heat'+side);
-    if(!on){overlay.classList.remove('isVisible');clearTimeout(state.heatRebuildTimers[side]);cancelAnimationFrame(state.heatFrames[side]);state.heatRebuildTimers[side]=0;state.heatFrames[side]=0;}
-    else scheduleHeat(side);
-    renderLegend(side,state.rows[side],control(side));
-  }else renderMap(side);
+  const t=state.toggles[side];
+  if(type==='rate'){
+    if(on){
+      if(!ratioSupported(control(side))){
+        $('status').textContent='Selecciona una variable individual y “Todos / total” en grado para activar la capa de proporciones.';
+        return;
+      }
+      state.heatBeforeRate[side]=t.heat;
+      t.heat=false;t.rate=true;
+      $('status').textContent='';
+    }else{
+      t.rate=false;t.heat=state.heatBeforeRate[side];
+    }
+    updateLayerButton(side,'heat');updateLayerButton(side,'rate');
+  }else{
+    t[type]=on;
+    if(type==='heat'&&on&&t.rate){t.rate=false;updateLayerButton(side,'rate')}
+    updateLayerButton(side,type);
+  }
+  if(type==='points'||type==='clusters'){renderMap(side);return}
+  if(heatActive(side))scheduleHeat(side);else hideHeat(side);
+  renderLegend(side,state.rows[side],control(side));
+  if(state.selected?.side===side)renderDetail(state.selected.row,side);
+  renderComparison();
 }
 function geometry(r){return new state.Point({longitude:r.lon,latitude:r.lat,spatialReference:{wkid:4326}})}
 /* Varios CCT pueden compartir exactamente la misma ubicación. En lugar de
@@ -288,7 +343,7 @@ function followHeatMap(side){
   state.heatMotionFrames[side]=requestAnimationFrame(()=>{
     state.heatMotionFrames[side]=0;
     const snap=state.heatSnapshots[side];
-    if(!snap||!state.toggles[side].heat||!canvas.classList.contains('isVisible'))return;
+    if(!snap||!heatActive(side)||!canvas.classList.contains('isVisible'))return;
     const projected=snap.anchors.map(geometry=>view.toScreen(geometry));
     if(projected.some(p=>!p||!Number.isFinite(p.x)||!Number.isFinite(p.y)))return;
     const [p0,px,py]=projected;
@@ -300,6 +355,7 @@ function followHeatMap(side){
 }
 function smoothstep(x){const t=Math.max(0,Math.min(1,x));return t*t*(3-2*t)}
 function drawHeat(side){
+  if(state.toggles[side].rate){drawRateHeat(side);return}
   const canvas=$('heat'+side),view=state.views[side];
   if(!canvas||!state.toggles[side].heat||!view?.ready)return;
   const map=$('map'+side),w=Math.round(map.clientWidth),h=Math.round(map.clientHeight);
@@ -371,9 +427,78 @@ function drawHeat(side){
   rememberHeatExtent(side,view,w,h);
   canvas.classList.add('isVisible');
 }
+
+/* CAPA OPCIONAL: razón local entre casos y matrícula, no densidad absoluta de CCT.
+   Se aplica la MISMA convolución gaussiana a numeradores y denominadores;
+   todas las escuelas con matrícula e indicador conocido (incluyendo cero casos)
+   contribuyen a la razón espacial. No altera la superficie de conteos al apagarla. */
+function drawRateHeat(side){
+  const canvas=$('heat'+side),view=state.views[side],c=control(side);
+  if(!canvas||!state.toggles[side].rate||!view?.ready||!ratioSupported(c))return;
+  const container=$('map'+side),w=Math.round(container.clientWidth),h=Math.round(container.clientHeight);
+  if(w<40||h<40)return;
+  const rows=rateRows(c);
+  if(!rows.length){hideHeat(side);return}
+  const cell=10,sigma=Math.max(5.2,Math.min(9.5,Math.min(w,h)*.095/cell));
+  const pad=Math.ceil(sigma*3)+2,cols=Math.ceil(w/cell),lines=Math.ceil(h/cell);
+  const gw=cols+pad*2,gh=lines+pad*2;
+  const numer=new Float32Array(gw*gh),denom=new Float32Array(gw*gh),presence=new Float32Array(gw*gh);
+  for(const r of rows){
+    const xy=view.toScreen(geometry(r));
+    if(!xy||!Number.isFinite(xy.x)||!Number.isFinite(xy.y))continue;
+    const x=xy.x/cell+pad,y=xy.y/cell+pad;
+    const xi=Math.floor(x),yi=Math.floor(y),fx=x-xi,fy=y-yi;
+    if(xi<0||xi>=gw-1||yi<0||yi>=gh-1)continue;
+    const cases=value(r,c.metric,'total');
+    const i=yi*gw+xi;
+    for(const [dx,dy,factor] of [[0,0,(1-fx)*(1-fy)],[1,0,fx*(1-fy)],[0,1,(1-fx)*fy],[1,1,fx*fy]]){
+      const index=i+dy*gw+dx;
+      numer[index]+=cases*factor;
+      denom[index]+=r.matricula*factor;
+      presence[index]+=factor;
+    }
+  }
+  const smoothNum=heatGaussian(numer,gw,gh,sigma);
+  const smoothDen=heatGaussian(denom,gw,gh,sigma);
+  const smoothPresence=heatGaussian(presence,gw,gh,sigma);
+  const oneSchoolKernel=1/(2*Math.PI*sigma*sigma);
+  const layer=document.createElement('canvas');layer.width=cols;layer.height=lines;
+  const layerCtx=layer.getContext('2d');if(!layerCtx)return;
+  const picture=layerCtx.createImageData(cols,lines);
+  let visible=false;
+  for(let y=0;y<lines;y++)for(let x=0;x<cols;x++){
+    const i=(y+pad)*gw+x+pad,support=smoothPresence[i];
+    if(support<.25*oneSchoolKernel||smoothDen[i]<=0)continue;
+    const percentage=100*smoothNum[i]/smoothDen[i];
+    if(!Number.isFinite(percentage)||percentage<RATE_HEAT_MIN[c.metric])continue;
+    const t=Math.min(1,percentage/RATE_HEAT_MAX[c.metric]);
+    const strength=smoothstep((support/oneSchoolKernel-.25)/.80);
+    const opacity=Math.round(175*Math.pow(smoothstep(t),.75)*strength);
+    if(opacity<3)continue;
+    const v=Math.min(3.999,t*4),k=Math.floor(v),mix=v-k;
+    const a=HEAT_STOPS[k],b=HEAT_STOPS[k+1],j=(y*cols+x)*4;
+    picture.data[j]=Math.round(a[0]+(b[0]-a[0])*mix);
+    picture.data[j+1]=Math.round(a[1]+(b[1]-a[1])*mix);
+    picture.data[j+2]=Math.round(a[2]+(b[2]-a[2])*mix);
+    picture.data[j+3]=opacity;visible=true;
+  }
+  if(!visible){hideHeat(side);return}
+  layerCtx.putImageData(picture,0,0);
+  const composited=document.createElement('canvas');composited.width=w;composited.height=h;
+  const fctx=composited.getContext('2d');if(!fctx)return;
+  fctx.imageSmoothingEnabled=true;fctx.imageSmoothingQuality='high';
+  fctx.drawImage(layer,0,0,w,h);
+  const ctx=canvas.getContext('2d');if(!ctx)return;
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+  canvas.style.width=w+'px';canvas.style.height=h+'px';canvas.style.transform='none';
+  ctx.clearRect(0,0,w,h);ctx.drawImage(composited,0,0);
+  rememberHeatExtent(side,view,w,h);
+  canvas.classList.add('isVisible');
+}
+
 function scheduleHeat(side){
   clearTimeout(state.heatRebuildTimers[side]);
-  if(!state.toggles[side].heat)return;
+  if(!heatActive(side))return;
   if(state.heatFrames[side])cancelAnimationFrame(state.heatFrames[side]);
   // Se agrupan los cambios de extent del SDK; solo se recalcula con mapa quieto.
   state.heatRebuildTimers[side]=setTimeout(()=>{
@@ -417,6 +542,24 @@ function renderLegend(side,rows,c){
     const cases=active.reduce((n,r)=>n+value(r,c.metric,c.grade),0);
     sections.push('<div class="legendGroup"><span class="legendGroupTitle">Calor · concentración espacial de casos</span><div class="legendBands"><span>Menor</span><i class="legendHeatScale" aria-hidden="true"></i><span>Mayor</span></div><span class="muted">'+fmt(cases)+' casos · '+fmt(active.length)+' escuelas con casos; intensidad relativa, no casos por color</span></div>');
   }
+  if(enabled.rate){
+    const participants=rateRows(c);
+    const cases=participants.reduce((sum,r)=>sum+value(r,c.metric,'total'),0);
+    const enrollment=participants.reduce((sum,r)=>sum+r.matricula,0);
+    sections.push('<div class="legendGroup"><span class="legendGroupTitle">Proporción · casos respecto a matrícula</span><div class="legendBands"><span>Menor</span><i class="legendHeatScale" aria-hidden="true"></i><span>Mayor</span></div><span class="muted">Escala fija de 0 a '+RATE_HEAT_MAX[c.metric]+' % para comparar ciclos. '+fmt(participants.length)+' CCT con matrícula · '+(enrollment?escapeHTML(fmtPct(100*cases/enrollment)):'—')+' global ponderado.</span></div>');
+  }
+  const notice=$('rateNotice'+side);
+  if(notice){
+    notice.classList.toggle('hidden',!enabled.rate);
+    if(enabled.rate){
+      const candidates=available(c).filter(r=>r.lat!==null&&r.lon!==null&&matches(r,c)&&value(r,c.metric,'total')!==null&&value(r,c.metric,'total')>=c.minimum);
+      const covered=rateRows(c).length;
+      notice.textContent=fmt(covered)+' de '+fmt(candidates.length)+' CCT seleccionados tienen matrícula y registro del indicador. '+
+         (c.nivel==='Primaria'?'No hay matrícula de primaria disponible en esta base. ':'')+
+         'La capa se calcula como suma local de casos / suma local de matrículas; no es una tasa oficial por grado ni matrícula verificada para cada ciclo.'+
+         (c.minimum>0?' El filtro «Mínimo de casos» también se aplica a esta capa.':'');
+    }
+  }
   target.innerHTML=sections.join('')||'<span class="muted">Activa puntos, clústeres o calor para ver su simbología.</span>';
 }
 function renderMap(side){
@@ -428,7 +571,8 @@ function renderMap(side){
   const layer=state.points[side];
   if(layer){layer.removeAll();layer.addMany(graphicsFor(rows,side));layer.visible=true}
   if(state.selected?.side===side)markSelected(side,state.selected.row);
-  if(state.toggles[side].heat)scheduleHeat(side);
+  if(heatActive(side))scheduleHeat(side);
+  else hideHeat(side);
 
 }
 function redrawClusters(side){
@@ -458,6 +602,7 @@ function locateSchool(side){
 }
 function refresh(side,{cycleChanged=false}={}){
   if(cycleChanged)populateCycleFilters(side);
+  if(state.toggles[side].rate&&!ratioSupported(control(side)))setToggle(side,'rate',false);
   renderMap(side);if(side==='A')updateSummary();
   renderComparison();
 }
@@ -532,7 +677,7 @@ function bind(){
         if(event.key==='Escape'){input.value='';refresh(side)}
       });
     }
-    for(const [id,type] of [['showSchools','points'],['showClusters','clusters'],['showHeat','heat']]){
+    for(const [id,type] of [['showSchools','points'],['showClusters','clusters'],['showHeat','heat'],['showRate','rate']]){
       el(side,id).addEventListener('click',()=>setToggle(side,type,!state.toggles[side][type]));
     }
     el(side,'clear').addEventListener('click',()=>clearFilters(side));
