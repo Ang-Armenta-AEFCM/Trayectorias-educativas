@@ -12,7 +12,7 @@ const METRICS = {total:'Total combinado', no_promovidos:'No promovidos', abandon
 const DATA = {'2025-2026':'data/trayectorias_2025_2026.json','2026-2027':'data/trayectorias_2026_2027.json'};
 const CDMX = {xmin:-99.38,ymin:19.03,xmax:-98.91,ymax:19.61,spatialReference:{wkid:4326}};
 const palette = ['#e6d194','#a57f2c','#1e5b4f','#9b2247','#611232'];
-const state = {compare:false,selected:null,data:{},views:{},points:{},highlights:{},pointOffsets:{A:new Map(),B:new Map()},rows:{A:[],B:[]},toggles:{A:{points:true,clusters:true,heat:true,rate:false},B:{points:true,clusters:true,heat:true,rate:false}},heatFrames:{A:0,B:0},heatMotionFrames:{A:0,B:0},heatSnapshots:{A:null,B:null},heatRebuildTimers:{A:0,B:0},heatBeforeRate:{A:true,B:true},mapReady:{A:false,B:false},compareOpen:false};
+const state = {compare:false,selected:null,data:{},views:{},points:{},highlights:{},pointOffsets:{A:new Map(),B:new Map()},rows:{A:[],B:[]},toggles:{A:{points:true,clusters:true,heat:true,rate:false},B:{points:true,clusters:true,heat:true,rate:false}},heatFrames:{A:0,B:0},heatMotionFrames:{A:0,B:0},heatSnapshots:{A:null,B:null},heatRebuildTimers:{A:0,B:0},heatBeforeRate:{A:true,B:true},ratePrevious:{A:null,B:null},mapReady:{A:false,B:false},compareOpen:false};
 
 function numeric(v){return v == null || v === '' ? null : (Number.isFinite(Number(v)) ? Number(v) : null)}
 function school(row,cycle,index){
@@ -186,9 +186,22 @@ function toggleCompare(on){
 function resetView(side){const v=state.views[side];if(!v)return;v.goTo(new state.Extent(CDMX).expand(1.04),{animate:false}).catch(()=>{});}
 function updateSummary(){
   const c=control('A'),rows=filtered('A'),nums=rows.map(r=>value(r,c.metric,c.grade));
-  $('countSchools').textContent=fmt(rows.length);
-  $('countCases').textContent=fmt(nums.reduce((sum,n)=>sum+n,0));
-  $('countMax').textContent=nums.length?fmt(Math.max(...nums)):'—';
+  const rateMode=state.toggles.A.rate&&ratioSupported(c);
+  const titles=$('stats').querySelectorAll('span');
+  if(rateMode){
+    const data=rateRows(c),cases=data.reduce((a,r)=>a+value(r,c.metric,'total'),0);
+    const enrollment=data.reduce((a,r)=>a+r.matricula,0);
+    const percentages=data.map(r=>rate(r,c.metric)).filter(Number.isFinite);
+    $('countSchools').textContent=fmt(data.length);
+    $('countCases').textContent=enrollment?fmtPct(100*cases/enrollment):'—';
+    $('countMax').textContent=percentages.length?fmtPct(Math.max(...percentages)):'—';
+    if(titles.length===3){titles[0].textContent='CCT con matrícula';titles[1].textContent='Proporción global';titles[2].textContent='Máximo por CCT'}
+  }else{
+    $('countSchools').textContent=fmt(rows.length);
+    $('countCases').textContent=fmt(nums.reduce((sum,n)=>sum+n,0));
+    $('countMax').textContent=nums.length?fmt(Math.max(...nums)):'—';
+    if(titles.length===3){titles[0].textContent='Escuelas';titles[1].textContent='Casos';titles[2].textContent='Máximo'}
+  }
   const missing=available(c).filter(r=>r.lat===null||r.lon===null).length;
   $('sourceNote').textContent=(c.cycle==='2025-2026'?'2025–2026: primaria y secundaria; abandono y reprobados (no promovidos) de las bases depuradas, no certificados de 3.º de secundaria.':'2026–2027: no promovidos y abandono de primaria y secundaria; no certificados de secundaria cuando existe registro. Abandono disponible por CCT y turno en secundaria, sin desglose por grado.')+(missing?' '+fmt(missing)+' CCT sin coordenadas siguen disponibles en la ficha comparativa.':'');
 }
@@ -205,17 +218,46 @@ function hideHeat(side){
 }
 function setToggle(side,type,on){
   const t=state.toggles[side];
+  let changedFilters=false;
   if(type==='rate'){
     if(on){
-      if(!ratioSupported(control(side))){
-        $('status').textContent='Selecciona una variable individual y “Todos / total” en grado para activar la capa de proporciones.';
-        return;
+      const original={metric:el(side,'metric').value,grado:el(side,'grado').value,nivel:el(side,'nivel').value};
+      // La vista inicia en “Total combinado”; antes el botón ignoraba el clic.
+      // Elegir una variable válida solo cuando el usuario solicita la capa.
+      if(el(side,'metric').value==='total'){
+        el(side,'metric').value='no_promovidos';
+        refreshGradeOptions(side);
+        changedFilters=true;
       }
+      if(el(side,'grado').value!=='total'){
+        el(side,'grado').value='total';
+        changedFilters=true;
+      }
+      // La fuente no contiene matrícula para primaria. Mostrar una capa real,
+      // no una pantalla en blanco que dé la impresión de un botón roto.
+      if(el(side,'nivel').value==='Primaria'){
+        el(side,'nivel').value='Secundaria';
+        changedFilters=true;
+      }
+      state.ratePrevious[side]=changedFilters?{original,automatic:{metric:el(side,'metric').value,grado:el(side,'grado').value,nivel:el(side,'nivel').value}}:null;
       state.heatBeforeRate[side]=t.heat;
       t.heat=false;t.rate=true;
       $('status').textContent='';
     }else{
       t.rate=false;t.heat=state.heatBeforeRate[side];
+      // Al apagar, recuperar los filtros anteriores solo si el usuario no
+      // los cambió manualmente durante la visualización proporcional.
+      const previous=state.ratePrevious[side];
+      if(previous){
+        for(const key of ['metric','nivel','grado']){
+          if(previous.original[key]!==previous.automatic[key] && el(side,key).value===previous.automatic[key]){
+            el(side,key).value=previous.original[key];
+            changedFilters=true;
+          }
+        }
+        state.ratePrevious[side]=null;
+        if(changedFilters)refreshGradeOptions(side);
+      }
     }
     updateLayerButton(side,'heat');updateLayerButton(side,'rate');
   }else{
@@ -223,9 +265,15 @@ function setToggle(side,type,on){
     if(type==='heat'&&on&&t.rate){t.rate=false;updateLayerButton(side,'rate')}
     updateLayerButton(side,type);
   }
+  if(changedFilters){
+    // La variable y el grado seleccionados ya se reflejan en el mapa y leyenda.
+    refresh(side);
+    return;
+  }
   if(type==='points'||type==='clusters'){renderMap(side);return}
   if(heatActive(side))scheduleHeat(side);else hideHeat(side);
   renderLegend(side,state.rows[side],control(side));
+  if(side==='A')updateSummary();
   if(state.selected?.side===side)renderDetail(state.selected.row,side);
   renderComparison();
 }
@@ -473,8 +521,10 @@ function drawRateHeat(side){
     if(!Number.isFinite(percentage)||percentage<RATE_HEAT_MIN[c.metric])continue;
     const t=Math.min(1,percentage/RATE_HEAT_MAX[c.metric]);
     const strength=smoothstep((support/oneSchoolKernel-.25)/.80);
-    const opacity=Math.round(175*Math.pow(smoothstep(t),.75)*strength);
-    if(opacity<3)continue;
+    // La escala anterior volvía casi transparente la mayoría de porcentajes reales
+    // (aprox. 0.1–2 %), aun cuando el botón estuviera activado.
+    const opacity=Math.round((90+145*Math.pow(smoothstep(t),.65))*strength);
+    if(opacity<8)continue;
     const v=Math.min(3.999,t*4),k=Math.floor(v),mix=v-k;
     const a=HEAT_STOPS[k],b=HEAT_STOPS[k+1],j=(y*cols+x)*4;
     picture.data[j]=Math.round(a[0]+(b[0]-a[0])*mix);
@@ -518,7 +568,11 @@ function renderLegend(side,rows,c){
   const counts=rows.map(row=>value(row,c.metric,c.grade)||0);
   const total=counts.reduce((sum,n)=>sum+n,0);
   const max=Math.max(1,...counts);
-  summary.textContent=fmt(rows.length)+' escuelas · '+fmt(total)+' casos';
+  if(enabled.rate){
+    const valid=rateRows(c),sumCases=valid.reduce((sum,r)=>sum+value(r,c.metric,'total'),0);
+    const sumMat=valid.reduce((sum,r)=>sum+r.matricula,0);
+    summary.textContent=fmt(valid.length)+' CCT con matrícula · '+(sumMat?fmtPct(sumCases/sumMat*100):'sin datos');
+  }else summary.textContent=fmt(rows.length)+' escuelas · '+fmt(total)+' casos';
   const sections=[];
   if(enabled.points){
     const buckets=palette.map((color,index)=>({color,index,n:0}));
@@ -554,9 +608,9 @@ function renderLegend(side,rows,c){
     if(enabled.rate){
       const candidates=available(c).filter(r=>r.lat!==null&&r.lon!==null&&matches(r,c)&&value(r,c.metric,'total')!==null&&value(r,c.metric,'total')>=c.minimum);
       const covered=rateRows(c).length;
-      notice.textContent=fmt(covered)+' de '+fmt(candidates.length)+' CCT seleccionados tienen matrícula y registro del indicador. '+
+      notice.textContent=(covered?('Capa proporcional ACTIVA: '+fmt(covered)+' de '+fmt(candidates.length)+' CCT con matrícula. '):'Capa proporcional ACTIVA, pero no hay CCT con matrícula válida para los filtros actuales. Cambia alcaldía, sostenimiento o nivel. ')+
          (c.nivel==='Primaria'?'No hay matrícula de primaria disponible en esta base. ':'')+
-         'La capa se calcula como suma local de casos / suma local de matrículas; no es una tasa oficial por grado ni matrícula verificada para cada ciclo.'+
+         'Porcentaje = casos / matrícula de referencia; no es una tasa oficial por grado ni matrícula verificada para cada ciclo.'+
          (c.minimum>0?' El filtro «Mínimo de casos» también se aplica a esta capa.':'');
     }
   }
